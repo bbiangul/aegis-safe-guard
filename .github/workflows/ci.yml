@@ -21,6 +21,9 @@ jobs:
       - name: Gas measurement
         run: forge test --isolate --match-test test_gasOverhead -vv
 
+      - name: Coverage
+        run: forge coverage --report summary
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22

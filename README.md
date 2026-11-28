@@ -86,7 +86,27 @@ forge test --isolate --match-test test_gasOverhead -vv
 O custo vem de ler a configuração do Safe duas vezes por transação. O contexto entre os dois ganchos fica em
 armazenamento transitório (EIP-1153), então o Guard precisa de uma rede com Cancun.
 
-Testes: 32 em Solidity contra os contratos reais do Safe v1.4.1, e 13 em JavaScript sobre os cenários da demo.
+Testes e cobertura:
+
+- 45 testes em Solidity contra os contratos reais do Safe v1.4.1. Três são propriedades com entradas aleatórias
+  (256 casos cada por execução):
+  - sem agendamento, o que sai do cofre em qualquer período não passa de `limite + limite × tempo / janela`, e uma
+    transferência passa exatamente quando cabe no limite;
+  - um lote MultiSend passa exatamente quando toda saída cabe no limite e não há aprovação;
+  - nenhuma transação sem agendamento altera donos, quórum, módulos, Guard, fallback handler ou implementação.
+- 13 testes em JavaScript sobre os cenários da demo.
+- `forge coverage` reporta 100% de linhas, instruções, ramos e funções em `src/AegisSafeGuard.sol` e
+  `src/ThresholdAttester.sol`.
+
+```bash
+forge coverage --report summary
+```
+
+Cobertura não prova ausência de falhas. Para checar se os testes realmente pegam erros, quebramos o Guard de
+propósito, uma alteração por vez (limite, impressão digital da configuração, analisador de lotes, veto). Quatro
+dessas quebras passaram despercebidas pelos testes novos na primeira rodada e viraram os testes
+`test_budgetBoundary_isExact`, `test_singletonSwapToLookalike_isCaught` e a checagem direta do Safe em
+`testFuzz_configNeverChangesWithoutSchedule`.
 
 ## Limites
 

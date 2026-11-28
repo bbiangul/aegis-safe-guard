@@ -12,6 +12,13 @@ import { AegisSafeGuard } from "../src/AegisSafeGuard.sol";
 import { ThresholdAttester } from "../src/ThresholdAttester.sol";
 import { MockToken, SingletonSwapper, Backdoor, DummyModule } from "./mocks/Mocks.sol";
 
+/// @dev Exposes the MultiSend payload parser for direct checks.
+contract ParserHarness is AegisSafeGuard {
+    function batchIsSensitive(bytes memory data) external pure returns (bool) {
+        return _batchIsSensitive(data);
+    }
+}
+
 contract AegisSafeGuardTest is Test {
     uint32 constant DELAY = 24 hours;
     uint32 constant EXPEDITED = 10 minutes;
@@ -161,6 +168,28 @@ contract AegisSafeGuardTest is Test {
         );
         assertEq(address(safe).balance, 1000 ether);
         assertEq(safe.getOwners().length, 3);
+    }
+
+    /// @dev A replacement implementation that answers every getter exactly like the real one. The guard stops it
+    ///      twice over: any delegatecall outside the registered MultiSend is flagged, and the fingerprint
+    ///      includes the singleton pointer, which is the only thing a lookalike cannot fake.
+    function test_singletonSwapToLookalike_isCaught() public {
+        SingletonSwapper swapper = new SingletonSwapper();
+        Safe lookalike = new Safe();
+        bytes memory data = abi.encodeCall(swapper.swap, (address(lookalike)));
+
+        assertFalse(_tryExec(safe, address(swapper), 0, data, Enum.Operation.DelegateCall));
+        _assertConfigUntouched();
+
+        // On an unguarded Safe the swap goes through and every getter still looks right...
+        Safe victim = _deploySafe(address(handler), 6);
+        bytes32 before = guard.configFingerprint(address(victim));
+        assertTrue(_tryExec(victim, address(swapper), 0, data, Enum.Operation.DelegateCall));
+        assertEq(address(uint160(uint256(vm.load(address(victim), 0)))), address(lookalike));
+        assertEq(victim.getOwners().length, 3);
+        assertEq(victim.getThreshold(), 2);
+        // ...but the fingerprint changed.
+        assertTrue(guard.configFingerprint(address(victim)) != before);
     }
 
     function test_configChanges_requireSchedule() public {
@@ -581,6 +610,311 @@ contract AegisSafeGuardTest is Test {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Properties (fuzzed)
+    // ---------------------------------------------------------------------------------------------
+
+    /// @dev Without a schedule, what leaves the Safe over any period is bounded by the leaky bucket,
+    ///      limit + limit * elapsed / window, and a transfer passes exactly when it fits the budget.
+    function testFuzz_unscheduledOutflowIsBoundedByBudget(uint96[6] memory amounts, uint32[6] memory gaps) public {
+        uint256 start = block.timestamp;
+        for (uint256 i = 0; i < 6; i++) {
+            vm.warp(block.timestamp + bound(gaps[i], 0, 12 hours));
+            uint256 amount = bound(amounts[i], 0, 30 ether);
+            bool fits = amount <= guard.available(address(safe), address(0));
+
+            assertEq(_tryExec(safe, attacker, amount, "", Enum.Operation.Call), fits, "passes iff it fits the budget");
+            assertLe(
+                attacker.balance,
+                ETH_LIMIT + (uint256(ETH_LIMIT) * (block.timestamp - start)) / WINDOW,
+                "leaky bucket bound"
+            );
+        }
+    }
+
+    /// @dev A MultiSend batch passes exactly when every tracked outflow fits and it carries no approval.
+    function testFuzz_batchesRespectBudgetAndNeverApprove(
+        uint96 ethAmount,
+        uint64 tokenAmount,
+        bool withApprove
+    )
+        public
+    {
+        uint256 eth = bound(ethAmount, 0, 40 ether);
+        uint256 tok = bound(tokenAmount, 0, 200_000e6);
+        bytes memory batch = abi.encodePacked(
+            _packed(attacker, eth, ""), _packed(address(token), 0, abi.encodeCall(token.transfer, (attacker, tok)))
+        );
+        if (withApprove) {
+            batch = abi.encodePacked(
+                batch, _packed(address(token), 0, abi.encodeCall(token.approve, (attacker, type(uint256).max)))
+            );
+        }
+
+        bool ok = _tryExec(
+            safe, address(multiSend), 0, abi.encodeCall(multiSend.multiSend, (batch)), Enum.Operation.DelegateCall
+        );
+
+        assertEq(ok, !withApprove && eth <= ETH_LIMIT && tok <= TOKEN_LIMIT, "passes iff inside the envelope");
+        assertEq(attacker.balance, ok ? eth : 0);
+        assertEq(token.balanceOf(attacker), ok ? tok : 0);
+        assertEq(token.allowance(address(safe), attacker), 0);
+    }
+
+    /// @dev No unscheduled transaction, whatever its arguments, leaves the Safe with a different configuration.
+    ///      The check reads the Safe directly, not the guard's own fingerprint.
+    function testFuzz_configNeverChangesWithoutSchedule(uint8 kind, address a, uint8 n) public {
+        _trySend(safe, _configChange(kind, a, n));
+        _assertConfigUntouched();
+    }
+
+    /// @dev Arguments are shaped so that most of these calls would succeed on an unguarded Safe.
+    function _configChange(uint8 kind, address a, uint8 n) internal returns (Tx memory t) {
+        t = Tx(address(safe), 0, "", Enum.Operation.Call);
+        kind = uint8(bound(kind, 0, 7));
+        uint256 i = n % 3;
+        address prev = i == 0 ? address(0x1) : owners[i - 1];
+        if (kind == 0) {
+            t.data = abi.encodeCall(safe.addOwnerWithThreshold, (a, bound(n, 0, 4)));
+        } else if (kind == 1) {
+            t.data = abi.encodeCall(safe.removeOwner, (prev, owners[i], bound(n, 0, 2)));
+        } else if (kind == 2) {
+            t.data = abi.encodeCall(safe.swapOwner, (prev, owners[i], a));
+        } else if (kind == 3) {
+            t.data = abi.encodeCall(safe.changeThreshold, (bound(n, 0, 4)));
+        } else if (kind == 4) {
+            t.data = abi.encodeCall(safe.setGuard, (n % 2 == 0 ? address(0) : a));
+        } else if (kind == 5) {
+            t.data = abi.encodeCall(safe.enableModule, (a));
+        } else if (kind == 6) {
+            t.data = abi.encodeCall(safe.setFallbackHandler, (a));
+        } else {
+            t = Tx(
+                address(new SingletonSwapper()),
+                0,
+                abi.encodeCall(SingletonSwapper.swap, (a)),
+                Enum.Operation.DelegateCall
+            );
+        }
+    }
+
+    function _assertConfigUntouched() internal view {
+        assertEq(address(uint160(uint256(vm.load(address(safe), 0)))), address(singleton), "singleton");
+        address[] memory current = safe.getOwners();
+        assertEq(current.length, 3, "owner count");
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(current[i], owners[i], "owner");
+        }
+        assertEq(safe.getThreshold(), 2, "threshold");
+        (address[] memory modules,) = safe.getModulesPaginated(address(0x1), 10);
+        assertEq(modules.length, 0, "modules");
+        assertEq(
+            address(
+                uint160(
+                    uint256(vm.load(address(safe), 0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8))
+                )
+            ),
+            address(guard),
+            "guard"
+        );
+        assertEq(
+            address(
+                uint160(
+                    uint256(vm.load(address(safe), 0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5))
+                )
+            ),
+            address(handler),
+            "fallback handler"
+        );
+    }
+
+    /// @dev Exactly the limit passes; one wei more does not.
+    function test_budgetBoundary_isExact() public {
+        assertFalse(_tryExec(safe, recipient, uint256(ETH_LIMIT) + 1, "", Enum.Operation.Call));
+        assertTrue(_tryExec(safe, recipient, ETH_LIMIT, "", Enum.Operation.Call));
+        assertFalse(_tryExec(safe, recipient, 1, "", Enum.Operation.Call));
+
+        bytes memory over = abi.encodeCall(token.transfer, (recipient, uint256(TOKEN_LIMIT) + 1));
+        bytes memory exact = abi.encodeCall(token.transfer, (recipient, TOKEN_LIMIT));
+        assertFalse(_tryExec(safe, address(token), 0, over, Enum.Operation.Call));
+        assertTrue(_tryExec(safe, address(token), 0, exact, Enum.Operation.Call));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Queue, veto and attester edge cases
+    // ---------------------------------------------------------------------------------------------
+
+    function test_cancel_byTheSafe() public {
+        bytes32 hash = _schedule(recipient, 100 ether, "", Enum.Operation.Call);
+        _exec(safe, address(guard), 0, abi.encodeCall(guard.cancel, (hash)), Enum.Operation.Call);
+
+        vm.warp(block.timestamp + DELAY);
+        _execRevert(
+            _needsSchedule(recipient, 100 ether, "", Enum.Operation.Call),
+            safe,
+            recipient,
+            100 ether,
+            "",
+            Enum.Operation.Call
+        );
+
+        vm.prank(address(safe));
+        vm.expectRevert(abi.encodeWithSelector(AegisSafeGuard.NotScheduled.selector, hash));
+        guard.cancel(hash);
+    }
+
+    function test_schedule_rejectsUnconfiguredCallerAndDuplicates() public {
+        vm.prank(attacker);
+        vm.expectRevert(AegisSafeGuard.NotConfigured.selector);
+        guard.schedule(attacker, 1 ether, "", AegisSafeGuard.Operation.Call);
+
+        bytes32 hash = _schedule(recipient, 100 ether, "", Enum.Operation.Call);
+        vm.prank(address(safe));
+        vm.expectRevert(abi.encodeWithSelector(AegisSafeGuard.AlreadyScheduled.selector, hash));
+        guard.schedule(recipient, 100 ether, "", AegisSafeGuard.Operation.Call);
+    }
+
+    function test_veto_needsQuorum_andCountsEachOwnerOnce() public {
+        (AegisSafeGuard.PolicyParams memory p, address[] memory assets, uint128[] memory limits) =
+            _policy(false, ETH_LIMIT, TOKEN_LIMIT);
+        p.vetoQuorum = 2;
+        Safe s = _deploySafe(address(handler), 7);
+        _exec(s, address(guard), 0, abi.encodeCall(guard.configure, (p, assets, limits)), Enum.Operation.Call);
+        _exec(s, address(s), 0, abi.encodeCall(s.setGuard, (address(guard))), Enum.Operation.Call);
+
+        bytes32 hash = guard.actionHash(address(s), attacker, 500 ether, "", AegisSafeGuard.Operation.Call);
+        vm.prank(owners[0]);
+        vm.expectRevert(abi.encodeWithSelector(AegisSafeGuard.NotScheduled.selector, hash));
+        guard.veto(address(s), hash);
+
+        _exec(
+            s,
+            address(guard),
+            0,
+            abi.encodeCall(guard.schedule, (attacker, 500 ether, "", AegisSafeGuard.Operation.Call)),
+            Enum.Operation.Call
+        );
+
+        vm.startPrank(owners[0]);
+        guard.veto(address(s), hash);
+        vm.expectRevert(AegisSafeGuard.AlreadyVetoed.selector);
+        guard.veto(address(s), hash);
+        vm.stopPrank();
+
+        // one veto is below quorum: still scheduled
+        (uint64 scheduledAt,,,) = guard.schedules(address(s), hash);
+        assertGt(scheduledAt, 0);
+
+        vm.prank(owners[1]);
+        guard.veto(address(s), hash);
+        (scheduledAt,,,) = guard.schedules(address(s), hash);
+        assertEq(scheduledAt, 0);
+    }
+
+    function test_withoutAttester_layer3IsOff() public {
+        (AegisSafeGuard.PolicyParams memory p, address[] memory assets, uint128[] memory limits) =
+            _policy(false, ETH_LIMIT, TOKEN_LIMIT);
+        p.attester = address(0);
+        Safe s = _deploySafe(address(handler), 8);
+        _exec(s, address(guard), 0, abi.encodeCall(guard.configure, (p, assets, limits)), Enum.Operation.Call);
+        _exec(s, address(s), 0, abi.encodeCall(s.setGuard, (address(guard))), Enum.Operation.Call);
+
+        vm.expectRevert(AegisSafeGuard.NoAttester.selector);
+        guard.freeze(address(s), 1 hours, uint64(block.timestamp + 1 hours), "");
+
+        // layers 1 and 2 are unaffected
+        assertTrue(_tryExec(s, recipient, 5 ether, "", Enum.Operation.Call));
+        assertFalse(_tryExec(s, recipient, 500 ether, "", Enum.Operation.Call));
+    }
+
+    function test_replacingTheAssetList_requiresSchedule() public {
+        (AegisSafeGuard.PolicyParams memory p,,) = _policy(false, ETH_LIMIT, TOKEN_LIMIT);
+        address[] memory assets = new address[](1);
+        uint128[] memory limits = new uint128[](1);
+        limits[0] = type(uint128).max;
+        bytes memory data = abi.encodeCall(guard.configure, (p, assets, limits));
+
+        _execRevert(
+            _needsSchedule(address(guard), 0, data, Enum.Operation.Call),
+            safe,
+            address(guard),
+            0,
+            data,
+            Enum.Operation.Call
+        );
+        assertEq(guard.trackedAssets(address(safe)).length, 2);
+    }
+
+    function test_untrackedAsset_hasNoBudget_andInterfaceIds() public view {
+        assertEq(guard.available(address(safe), address(0xdead)), 0);
+        assertTrue(guard.supportsInterface(0xe6d7a83a));
+        assertTrue(guard.supportsInterface(0x01ffc9a7));
+        assertFalse(guard.supportsInterface(0xffffffff));
+    }
+
+    function test_batchParser_treatsAnythingMalformedAsSensitive() public {
+        ParserHarness h = new ParserHarness();
+        bytes memory transfer = abi.encodeCall(token.transfer, (recipient, 1));
+        bytes memory good = abi.encodePacked(_packed(recipient, 1 ether, ""), _packed(address(token), 0, transfer));
+
+        assertFalse(h.batchIsSensitive(abi.encodeCall(multiSend.multiSend, (good))));
+
+        // too short, or not multiSend(bytes)
+        assertTrue(h.batchIsSensitive(hex"8d80ff0a"));
+        assertTrue(h.batchIsSensitive(abi.encodeWithSelector(0xdeadbeef, good)));
+        // ABI offset that is not the canonical 32
+        assertTrue(h.batchIsSensitive(abi.encodePacked(bytes4(0x8d80ff0a), uint256(64), good.length, good)));
+        // declared length longer than the payload
+        assertTrue(h.batchIsSensitive(abi.encodePacked(bytes4(0x8d80ff0a), uint256(32), good.length + 1, good)));
+        // trailing bytes that are not a whole entry
+        assertTrue(h.batchIsSensitive(abi.encodeCall(multiSend.multiSend, (abi.encodePacked(good, hex"00")))));
+        // an entry that is a delegatecall
+        bytes memory delegate = abi.encodePacked(uint8(1), recipient, uint256(0), uint256(0));
+        assertTrue(h.batchIsSensitive(abi.encodeCall(multiSend.multiSend, (delegate))));
+        // an entry whose data length runs past the end
+        bytes memory overrun = abi.encodePacked(uint8(0), recipient, uint256(0), uint256(100), hex"aabbccdd");
+        assertTrue(h.batchIsSensitive(abi.encodeCall(multiSend.multiSend, (overrun))));
+        // an approval hidden as the last entry
+        bytes memory approve = abi.encodeCall(token.approve, (attacker, 1));
+        assertTrue(
+            h.batchIsSensitive(
+                abi.encodeCall(multiSend.multiSend, (abi.encodePacked(good, _packed(address(token), 0, approve))))
+            )
+        );
+    }
+
+    function test_thresholdAttester_constructorAndMalleability() public {
+        address[] memory set = new address[](2);
+        set[0] = attesters[0];
+        set[1] = attesters[1];
+
+        vm.expectRevert(ThresholdAttester.InvalidSignerSet.selector);
+        new ThresholdAttester(set, 0);
+        vm.expectRevert(ThresholdAttester.InvalidSignerSet.selector);
+        new ThresholdAttester(set, 3);
+
+        set[1] = address(0);
+        vm.expectRevert(ThresholdAttester.InvalidSignerSet.selector);
+        new ThresholdAttester(set, 1);
+        set[1] = attesters[0];
+        vm.expectRevert(ThresholdAttester.InvalidSignerSet.selector);
+        new ThresholdAttester(set, 1);
+
+        assertEq(attester.signerCount(), 3);
+
+        bytes32 digest = keccak256("digest");
+        bytes memory s1 = _sig(attesterKeys[1], digest);
+        // not a whole number of signatures
+        assertFalse(attester.isValidAttestation(digest, abi.encodePacked(_sig(attesterKeys[0], digest), s1, hex"00")));
+        // the malleable twin (n - s, flipped v) of a valid signature recovers the same signer and is refused
+        (uint8 v, bytes32 r, bytes32 sLow) = vm.sign(attesterKeys[0], digest);
+        bytes32 sHigh = bytes32(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 - uint256(sLow));
+        assertEq(ecrecover(digest, v == 27 ? 28 : 27, r, sHigh), attesters[0]);
+        assertFalse(
+            attester.isValidAttestation(digest, abi.encodePacked(r, sHigh, v == 27 ? uint8(28) : uint8(27), s1))
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Cost
     // ---------------------------------------------------------------------------------------------
 
@@ -719,6 +1053,22 @@ contract AegisSafeGuardTest is Test {
         if (expectRevert) vm.expectRevert(err);
         bool ok = s.execTransaction(t.to, t.value, t.data, t.op, 0, 0, 0, address(0), payable(address(0)), sigs);
         if (!expectRevert) assertTrue(ok);
+    }
+
+    function _tryExec(Safe s, address to, uint256 value, bytes memory data, Enum.Operation op) internal returns (bool) {
+        return _trySend(s, Tx(to, value, data, op));
+    }
+
+    /// @dev Like _send, but reports a revert instead of asserting on it.
+    function _trySend(Safe s, Tx memory t) internal returns (bool) {
+        bytes memory sigs = _signOwners(_txHash(s, t));
+        try s.execTransaction(t.to, t.value, t.data, t.op, 0, 0, 0, address(0), payable(address(0)), sigs) returns (
+            bool ok
+        ) {
+            return ok;
+        } catch {
+            return false;
+        }
     }
 
     function _txHash(Safe s, Tx memory t) internal view returns (bytes32) {
