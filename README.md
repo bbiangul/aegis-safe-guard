@@ -6,6 +6,8 @@ signatário pode vetar.
 
 Projeto do Hack Brasil 2026, trilha Cibersegurança.
 
+**Demo no ar:** https://bbiangul.github.io/aegis-safe-guard/
+
 ## O problema
 
 Um multisig confia no que os signatários assinam. Quando a interface mente, ou quando as chaves são roubadas, as
