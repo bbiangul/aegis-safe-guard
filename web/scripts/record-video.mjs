@@ -13,7 +13,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const OUT = resolve(web, '../video/aegis-safe-guard-demo.mp4')
+const OUT = resolve(web, 'public/aegis-safe-guard-demo.mp4')
 const PORT = 5197
 const VOICE = process.env.VOICE ?? 'Luciana'
 const NARRATE = process.env.NARRATION !== 'off'

@@ -7,4 +7,3 @@ web/dist/
 .env.*
 .DS_Store
 web/src/artifacts.json
-video/
