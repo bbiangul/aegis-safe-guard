@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      - name: Solidity tests
+        run: forge test
+
+      - name: Gas measurement
+        run: forge test --isolate --match-test test_gasOverhead -vv
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Demo scenarios against the compiled contracts
+        working-directory: web
+        run: |
+          npm ci
+          npm run sync
+          npm test
+          npm run build

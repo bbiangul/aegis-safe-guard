@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AegisSafeGuard: dois cofres, as mesmas transações</title>
+    <meta
+      name="description"
+      content="Demo do AegisSafeGuard: os contratos reais do Safe v1.4.1 e do Guard executando no navegador, lado a lado, com e sem proteção."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <header class="masthead">
+      <p class="masthead-name">AegisSafeGuard</p>
+      <h1>Dois cofres iguais.<br />As mesmas transações.<br />Um deles confere o resultado.</h1>
+      <p class="masthead-lede">
+        Um Guard para tesourarias em Safe que não tenta adivinhar se uma transação é maliciosa. Ele compara o cofre
+        antes e depois de cada execução. O que foge das regras só passa depois de uma espera, e um signatário pode
+        vetar.
+      </p>
+      <p class="masthead-note">
+        Tudo abaixo roda no seu navegador: o bytecode compilado do Safe v1.4.1 e do Guard, numa EVM em JavaScript. Sem
+        rede, sem carteira, sem servidor.
+      </p>
+    </header>
+
+    <main>
+      <section class="bench" aria-labelledby="bench-title">
+        <h2 id="bench-title" class="visually-hidden">Bancada de cenários</h2>
+        <div class="picker" role="tablist" aria-label="Cenários" id="picker"></div>
+
+        <div class="brief">
+          <p class="brief-text" id="summary"></p>
+          <button class="run" id="run" type="button">Executar cenário</button>
+        </div>
+
+        <div class="tapes" id="tapes" aria-live="polite"></div>
+        <p class="engine-error" id="engine-error" hidden></p>
+      </section>
+
+      <section class="notes" aria-labelledby="how-title">
+        <div class="note">
+          <h2 id="how-title">Como o Guard decide</h2>
+          <dl class="layers">
+            <dt>Confere o resultado, não o pedido</dt>
+            <dd>
+              Depois de cada execução, a implementação, os donos, o quórum, os módulos, o próprio Guard e o fallback
+              handler precisam estar iguais, e a saída líquida de cada ativo precisa caber num limite que se recompõe
+              com o tempo. Delegatecalls, aprovações e reembolsos de gás nunca são rotina.
+            </dd>
+            <dt>Fila de espera com veto</dt>
+            <dd>
+              O que foge disso reverte, a menos que o próprio Safe tenha agendado exatamente aquela ação antes. O
+              agendamento é público, e um signatário pode cancelá-lo durante a espera.
+            </dd>
+            <dt>Atestador de poder limitado</dt>
+            <dd>
+              Um conjunto k de n pode encurtar uma espera já iniciada pelos donos ou zerar o limite por até 24 h. Não
+              aprova, não bloqueia para sempre e não move fundos. Se cair ou for comprometido, o pior caso é esperar o
+              prazo normal.
+            </dd>
+          </dl>
+          <p class="policy" id="policy"></p>
+        </div>
+
+        <div class="note">
+          <h2>O que ele não faz</h2>
+          <ul class="limits">
+            <li>
+              Não vê permits ERC-1271: com o fallback handler padrão, uma assinatura fora da cadeia basta. Veja o
+              cenário “Limite conhecido”.
+            </li>
+            <li>Só limita os ativos cadastrados (até 16). Outros tokens, NFTs e posições em DeFi ficam de fora.</li>
+            <li>Quem tem as chaves ainda leva o limite de uma janela.</li>
+            <li>
+              Com todas as chaves comprometidas, o Guard só atrasa. Alguém precisa ver o agendamento e vetar.
+            </li>
+            <li>Módulos do Safe 1.4.1 não passam por Guards.</li>
+            <li>É um protótipo sem auditoria. Não proteja fundos reais com ele.</li>
+          </ul>
+        </div>
+
+        <div class="note">
+          <h2>Confira você mesmo</h2>
+          <p>
+            Cada cenário desta página também roda sem interface, e os testes em Solidity exercitam o Guard contra os
+            contratos do Safe.
+          </p>
+          <pre class="commands"><code>forge test
+cd web
+npm install
+npm run sync
+npm test</code></pre>
+          <p id="repo-link" hidden>O código está em <a id="repo-anchor" href="#"></a>.</p>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
